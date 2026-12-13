@@ -269,6 +269,66 @@ class LivingTests(fixtures.SyntheticTests):
         self.assertEqual(self.revision,header['originRevision'])
         self.assertEqual(local,git(self.repo,'rev-parse','HEAD').decode().strip())
 
+    def test_sequential_supersede_then_retire_preserves_verbatim_history(self):
+        v1 = 'AlphaChainToken\r\n## CURRENT\n<!-- knowledge-entry {"spoof":1} -->\nα🌲  '
+        v2 = 'BetaChainToken\r\n\tsecond version '
+        v3 = 'GammaChainToken\r\nthird version  '
+        d2 = self.change(op='add', text=v1)
+        d3 = self.change(op='supersede', decision_id=d2['decisionId'], text=v2)
+        d4 = self.change(op='supersede', decision_id=d3['decisionId'], text=v3)
+        retired = self.change(op='retire', decision_id=d4['decisionId'])
+        self.assertIsNone(retired['decisionId'])
+        active = self.service.project_brief('website')['text']
+        for payload, token in ((v1, 'AlphaChainToken'), (v2, 'BetaChainToken'), (v3, 'GammaChainToken')):
+            self.assertNotIn(payload, active)
+            self.assertEqual([], self.service.project_find(token)['matches'])
+        self.assertIn('Use semantic HTML.', active)
+        full = self.service.project_brief('website', include_history=True, limit=1000000)
+        hist_seg = next(s for s in full['segments'] if s['path'] == 'projects/website/brief.md' and s['section'] == 'HISTORY')
+        hist_text = full['text'][hist_seg['offset']:hist_seg['offset'] + hist_seg['length']]
+        for payload in (v1, v2, v3):
+            self.assertIn(payload, hist_text)
+        self.assertIn(f"by {d3['decisionId']}", hist_text)
+        self.assertIn(f"by {d4['decisionId']}", hist_text)
+        self.assertIn('no replacement', hist_text)
+        doc = k.parse_document((self.repo/'projects/website/brief.md').read_bytes().decode())
+        self.assertEqual(['D1'], [e['id'] for e in doc['current']])
+        self.assertEqual([v1, v2, v3], [e['text'] for e in doc['history']])
+        self.assertEqual([d3['decisionId'], d4['decisionId'], None], [e.get('replacement') for e in doc['history']])
+
+    def test_retire_and_supersede_noncurrent_decision_refused(self):
+        d2 = self.change(op='add', text='OriginalNonCurrentPayload\r\n')
+        d3 = self.change(op='supersede', decision_id=d2['decisionId'], text='SupersededNonCurrentPayload\r\n')
+        self.change(op='retire', decision_id=d3['decisionId'])
+        before = self.fingerprint()
+        for kwargs in (
+            dict(op='supersede', decision_id=d2['decisionId'], text='Cannot replace old'),
+            dict(op='retire', decision_id=d2['decisionId']),
+            dict(op='supersede', decision_id=d3['decisionId'], text='Cannot revive retired'),
+            dict(op='retire', decision_id='D99'),
+        ):
+            self.error('DECISION_NOT_CURRENT', self.change, **kwargs)
+        self.assertEqual(before, self.fingerprint())
+        full = self.service.project_brief('website', include_history=True, limit=1000000)['text']
+        self.assertIn('OriginalNonCurrentPayload\r\n', full)
+        self.assertIn('SupersededNonCurrentPayload\r\n', full)
+
+    def test_global_supersede_and_retire_preserved_in_history(self):
+        g_old = 'GlobalRetiredFirst\r\n  '
+        g_mid = 'GlobalRetiredSecond\r\n\t'
+        g2 = self.service.project_update(scope='global', op='add', text=g_old, expectedRevision=self.revision)
+        g3 = self.service.project_update(scope='global', op='supersede', decision_id=g2['decisionId'], text=g_mid, expectedRevision=g2['revision'])
+        self.service.project_update(scope='global', op='retire', decision_id=g3['decisionId'], expectedRevision=g3['revision'])
+        active = self.service.project_brief('api')['text']
+        self.assertNotIn('GlobalRetiredFirst', active)
+        self.assertNotIn('GlobalRetiredSecond', active)
+        full = self.service.project_brief('api', include_history=True, limit=1000000)
+        g_hist = next(s for s in full['segments'] if s['path'] == 'rules/global.md' and s['section'] == 'HISTORY')
+        g_hist_text = full['text'][g_hist['offset']:g_hist['offset'] + g_hist['length']]
+        self.assertIn(g_old, g_hist_text)
+        self.assertIn(g_mid, g_hist_text)
+        self.assertIn('no replacement', g_hist_text)
+
 
 # Inherited W8 methods run through test_knowledge.py; keep this suite focused.
 for name in list(dir(fixtures.SyntheticTests)):
